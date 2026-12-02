@@ -49,11 +49,16 @@ var mux sync.Mutex
 var reconnectRun struct {
 	sync.Mutex
 	cancel context.CancelFunc
+	save   func()
 }
 
 func cancelReconnect() {
 	reconnectRun.Lock()
 	defer reconnectRun.Unlock()
+	if reconnectRun.save != nil {
+		reconnectRun.save()
+		reconnectRun.save = nil
+	}
 	if reconnectRun.cancel != nil {
 		reconnectRun.cancel()
 		reconnectRun.cancel = nil
@@ -479,7 +484,16 @@ func restoreReconnect(cfg *config.Config) {
 	reconnectRun.cancel = cancel
 	reconnectRun.Unlock()
 
-	if !group.PrepareReconnect(ctx, options, cfg.ReconnectIdentities) {
+	restored, save := group.PrepareReconnect(ctx, options, cfg.ReconnectIdentities)
+	reconnectRun.Lock()
+	reconnectRun.save = save
+	reconnectRun.Unlock()
+	for _, candidate := range group.Providers() {
+		if inline, ok := candidate.(*provider.CompatibleProvider); ok {
+			inline.OnHealthCheckCompleted(save)
+		}
+	}
+	if !restored {
 		return
 	}
 	for name, candidate := range cfg.Providers {

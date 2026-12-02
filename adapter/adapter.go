@@ -88,6 +88,15 @@ func (p *Proxy) DelayHistoryForTestUrl(url string) []C.DelayHistory {
 	return histories
 }
 
+// RestoreDelayHistory seeds a URL's state before provider health checks start.
+func (p *Proxy) RestoreDelayHistory(url string, record C.DelayHistory) {
+	p.extra.LoadOrStoreFn(url, func() *internalProxyState {
+		state := &internalProxyState{history: queue.New[C.DelayHistory](defaultHistoriesNum), alive: atomic.NewBool(true)}
+		state.history.Put(record)
+		return state
+	})
+}
+
 // ExtraDelayHistories return all delay histories for each test URL
 // implements C.Proxy
 func (p *Proxy) ExtraDelayHistories() map[string]C.ProxyState {

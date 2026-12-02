@@ -41,6 +41,7 @@ type HealthCheck struct {
 	timeout        time.Duration
 	skipInitial    bool
 	firstUse       atomic.Bool
+	afterCheck     func()
 }
 
 func (hc *HealthCheck) process() {
@@ -149,6 +150,9 @@ func (hc *HealthCheck) check() {
 			}
 		}
 		_ = b.Wait()
+		if hc.afterCheck != nil && hc.ctx.Err() == nil {
+			hc.afterCheck()
+		}
 		log.Debugln("Finish A Health Checking {%s}", id)
 		return struct{}{}, nil
 	})

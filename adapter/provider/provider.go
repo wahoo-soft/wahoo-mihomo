@@ -335,6 +335,11 @@ func NewCompatibleProvider(name string, proxies []C.Proxy, hc *HealthCheck) (*Co
 	return wrapper, nil
 }
 
+// OnHealthCheckCompleted registers a callback before Initial.
+func (cp *CompatibleProvider) OnHealthCheckCompleted(save func()) {
+	cp.healthCheck.afterCheck = save
+}
+
 // DeferInitialHealthCheck is used before Initial, once a V3 reconnect has
 // been verified. Unused groups wait until real traffic touches them.
 func (cp *CompatibleProvider) DeferInitialHealthCheck(untilUsed bool) {

@@ -27,7 +27,6 @@ type URLTest struct {
 	disableUDP     bool
 	fastNode       C.Proxy
 	selectionMu    sync.Mutex
-	reconnect      *reconnectState
 }
 
 func (u *URLTest) Now() string {
@@ -61,7 +60,6 @@ func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Co
 	c, err = proxy.DialContext(ctx, metadata)
 	if err == nil {
 		c.AppendToChains(u)
-		u.rememberReconnectProxy(proxy)
 	} else {
 		u.onDialFailed(proxy.Type(), err, u.healthCheck)
 	}
@@ -85,7 +83,6 @@ func (u *URLTest) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 	pc, err := proxy.ListenPacketContext(ctx, metadata)
 	if err == nil {
 		pc.AppendToChains(u)
-		u.rememberReconnectProxy(proxy)
 	} else {
 		u.onDialFailed(proxy.Type(), err, u.healthCheck)
 	}
@@ -129,6 +126,23 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 		}
 	}
 
+	pool := u.latencyPool(proxies, func(proxy C.Proxy) uint16 {
+		if !proxy.AliveForTestUrl(u.testUrl) {
+			return 0
+		}
+		return proxy.LastDelayForTestUrl(u.testUrl)
+	})
+	if len(pool) == 0 {
+		// Keep upstream's first-proxy behavior when no result is usable, but
+		// do not pin this provisional choice before the first successful test.
+		u.fastNode = nil
+		return proxies[0]
+	}
+	u.fastNode = pool[rand.Intn(len(pool))]
+	return u.fastNode
+}
+
+func (u *URLTest) latencyPool(proxies []C.Proxy, delayFor func(C.Proxy) uint16) []C.Proxy {
 	type candidate struct {
 		proxy C.Proxy
 		delay uint16
@@ -136,10 +150,7 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 	var candidates []candidate
 	minDelay := uint32(0xffff)
 	for _, proxy := range proxies {
-		if !proxy.AliveForTestUrl(u.testUrl) {
-			continue
-		}
-		delay := proxy.LastDelayForTestUrl(u.testUrl)
+		delay := delayFor(proxy)
 		// Upstream uses 0xffff for missing/failed samples; zero is not a
 		// successful RTT either. Never let an untested proxy enter the pool.
 		if delay == 0 || delay == 0xffff {
@@ -157,14 +168,7 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 			pool = append(pool, candidate.proxy)
 		}
 	}
-	if len(pool) == 0 {
-		// Keep upstream's first-proxy behavior when no result is usable, but
-		// do not pin this provisional choice before the first successful test.
-		u.fastNode = nil
-		return proxies[0]
-	}
-	u.fastNode = pool[rand.Intn(len(pool))]
-	return u.fastNode
+	return pool
 }
 
 // SupportUDP implements C.ProxyAdapter

@@ -6,11 +6,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"math/rand"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/component/ca"
@@ -40,166 +42,196 @@ func (o ReconnectOptions) Valid() bool {
 		filepath.IsAbs(o.CacheDir) && o.TTLHours >= 0 && o.TTLHours <= 168
 }
 
-type reconnectRecord struct {
-	NodeID      string    `json:"node_id"`
-	ValidatedAt time.Time `json:"validated_at"`
-}
+const maxReconnectHistoryBytes = 1 << 20
+
+type reconnectHistory map[string]C.DelayHistory
 
 type reconnectState struct {
 	ctx        context.Context
 	path       string
 	identities map[string]string
 	verify     func(context.Context, C.Proxy, string) bool
-	probing    bool
-	lastID     string
-	lastProbe  time.Time
-	lastOK     bool
+	ttl        time.Duration
+	mu         sync.Mutex
 }
 
-// PrepareReconnect runs while the tunnel is loading, before provider startup.
-// A successful restore seeds automatic selection without fixing the group.
-func (u *URLTest) PrepareReconnect(ctx context.Context, options ReconnectOptions, identities map[string]string) bool {
-	key := sha256.Sum256([]byte(options.Scope + "\x00" + u.Name()))
+// PrepareReconnect runs before provider startup. It returns a persistence
+// callback for completed health checks and normal shutdown.
+func (u *URLTest) PrepareReconnect(ctx context.Context, options ReconnectOptions, identities map[string]string) (bool, func()) {
+	key := sha256.Sum256([]byte(options.Scope + "\x00" + u.Name() + "\x00" + u.testUrl))
 	state := &reconnectState{
 		ctx: ctx, path: filepath.Join(options.CacheDir, hex.EncodeToString(key[:])+".json"),
-		identities: identities, verify: verifyProxyReachability,
+		identities: identities, verify: verifyProxyReachability, ttl: defaultReconnectTTL,
 	}
-	return u.prepareReconnect(state, options.TTLHours)
+	if options.TTLHours != 0 {
+		state.ttl = time.Duration(options.TTLHours) * time.Hour
+	}
+	return u.prepareReconnect(state), func() { u.saveReconnectHistory(state) }
 }
 
-func (u *URLTest) prepareReconnect(state *reconnectState, ttlHours int) bool {
+func (u *URLTest) prepareReconnect(state *reconnectState) bool {
 	started := time.Now()
-	hit, probes, restored, reason := false, 0, false, "cache_miss"
+	historyCount, candidateCount, probes, restored, reason := 0, 0, 0, false, "cache_miss"
+	selectedID := "none"
 	defer func() {
-		log.Infoln("[Reconnect] last_server_cache_hit=%t restore_result=%t restore_ms=%d probe_count=%d full_probe_triggered=%t fallback_reason=%s",
-			hit, restored, time.Since(started).Milliseconds(), probes, !restored, reason)
+		log.Infoln("[Reconnect] history_hit=%t history_count=%d candidate_count=%d selected_node=%s restore_result=%t restore_ms=%d probe_count=%d full_probe_triggered=%t fallback_reason=%s",
+			historyCount > 0, historyCount, candidateCount, selectedID, restored, time.Since(started).Milliseconds(), probes, !restored, reason)
 	}()
 
 	u.selectionMu.Lock()
-	if u.selected != "" {
-		u.selectionMu.Unlock()
+	manual := u.selected != ""
+	u.selectionMu.Unlock()
+	if manual {
 		reason = "manual_selection"
 		return false
 	}
-	u.reconnect = state
-	u.selectionMu.Unlock()
 
-	record, reason := readReconnectRecord(state.path, ttlHours, started)
+	history, reason := readReconnectHistory(state.path)
 	if reason != "" {
 		return false
 	}
-	hit = true
-	reason = "node_changed"
-	for _, proxy := range u.GetProxies(false) {
-		if state.identities[proxy.Name()] != record.NodeID {
+
+	proxies := u.GetProxies(false)
+	records := make(map[C.Proxy]C.DelayHistory)
+	matched := false
+	for _, proxy := range proxies {
+		record, found := history[state.identities[proxy.Name()]]
+		if !found {
 			continue
 		}
-
-		probes++
-		ctx, cancel := context.WithTimeout(state.ctx, reconnectProbeTimeout)
-		ok := state.verify(ctx, proxy, u.testUrl) && ctx.Err() == nil
-		cancel()
-		if !ok {
-			reason = "validation_failed"
-			return false
+		matched = true
+		if validReconnectSample(record, started, state.ttl) {
+			records[proxy] = record
 		}
-
-		u.selectionMu.Lock()
-		defer u.selectionMu.Unlock()
-		if u.selected != "" || state.ctx.Err() != nil {
-			reason = "selection_changed"
-			return false
-		}
-		u.fastNode = proxy
-		state.lastID, state.lastProbe, state.lastOK = record.NodeID, started, true
-		writeReconnectRecord(state.path, reconnectRecord{NodeID: record.NodeID, ValidatedAt: time.Now()})
-		restored = true
-		reason = "none"
-		return true
 	}
-	return false
-}
+	historyCount = len(records)
+	if historyCount == 0 {
+		reason = "node_changed"
+		if matched {
+			reason = "cache_expired"
+		}
+		return false
+	}
+	pool := u.latencyPool(proxies, func(proxy C.Proxy) uint16 { return records[proxy].Delay })
+	candidateCount = len(pool)
+	if candidateCount == 0 {
+		reason = "no_candidates"
+		return false
+	}
 
-// Only qualify the active automatic node, after it has carried a dial. A
-// separate HTTPS request through the proxy checks reachability without
-// changing the candidate pool's health or latency observations.
-func (u *URLTest) rememberReconnectProxy(proxy C.Proxy) {
+	proxy := pool[rand.Intn(candidateCount)]
+	id := state.identities[proxy.Name()]
+	selectedID = id
+	if len(selectedID) > 12 {
+		selectedID = selectedID[:12]
+	}
+	probes++
+	ctx, cancel := context.WithTimeout(state.ctx, reconnectProbeTimeout)
+	ok := state.verify(ctx, proxy, u.testUrl) && ctx.Err() == nil
+	cancel()
+	if !ok {
+		reason = "validation_failed"
+		if state.ctx.Err() == nil {
+			delete(history, id)
+			writeReconnectHistory(state.path, history)
+		}
+		return false
+	}
+
 	u.selectionMu.Lock()
 	defer u.selectionMu.Unlock()
-	state := u.reconnect
-	if state == nil || state.ctx.Err() != nil || state.probing || u.selected != "" || u.fastNode != proxy {
-		return
+	if u.selected != "" || state.ctx.Err() != nil {
+		reason = "selection_changed"
+		return false
 	}
-	id := state.identities[proxy.Name()]
-	retryAfter := time.Minute
-	if state.lastOK {
-		retryAfter = 30 * time.Minute
-	}
-	if id == "" || id == state.lastID && time.Since(state.lastProbe) < retryAfter {
-		return
-	}
-
-	state.probing = true
-	state.lastID, state.lastProbe = id, time.Now()
-	go func() {
-		ctx, cancel := context.WithTimeout(state.ctx, reconnectProbeTimeout)
-		defer cancel()
-		ok := state.verify(ctx, proxy, u.testUrl)
-		u.selectionMu.Lock()
-		defer u.selectionMu.Unlock()
-		state.probing = false
-		state.lastOK = false
-		if ok && u.reconnect == state && ctx.Err() == nil && u.fastNode == proxy && u.selected == "" {
-			state.lastOK = true
-			writeReconnectRecord(state.path, reconnectRecord{NodeID: id, ValidatedAt: time.Now()})
+	for candidate, record := range records {
+		if restorer, ok := candidate.(interface {
+			RestoreDelayHistory(string, C.DelayHistory)
+		}); ok {
+			restorer.RestoreDelayHistory(u.testUrl, record)
 		}
-	}()
+	}
+	u.fastNode = proxy
+	restored, reason = true, "none"
+	return true
 }
 
-func readReconnectRecord(path string, ttlHours int, now time.Time) (reconnectRecord, string) {
-	var record reconnectRecord
+func validReconnectSample(record C.DelayHistory, now time.Time, ttl time.Duration) bool {
+	return record.Delay != 0 && record.Delay != 0xffff && !record.Time.After(now) && now.Sub(record.Time) < ttl
+}
+
+func (u *URLTest) saveReconnectHistory(state *reconnectState) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.ctx.Err() != nil {
+		return
+	}
+	previous, _ := readReconnectHistory(state.path)
+	history := make(reconnectHistory)
+	now := time.Now()
+	for _, proxy := range u.GetProxies(false) {
+		id := state.identities[proxy.Name()]
+		if id == "" {
+			continue
+		}
+		observation := proxy.ExtraDelayHistories()[u.testUrl]
+		samples := observation.History
+		if len(samples) == 0 {
+			if record := previous[id]; validReconnectSample(record, now, state.ttl) {
+				history[id] = record
+			}
+			continue
+		}
+		if record := samples[len(samples)-1]; observation.Alive && validReconnectSample(record, now, state.ttl) {
+			history[id] = record
+		}
+	}
+	if writeReconnectHistory(state.path, history) {
+		log.Debugln("[Reconnect] latency_history_cache_write records=%d", len(history))
+	}
+}
+
+func readReconnectHistory(path string) (reconnectHistory, string) {
 	file, err := os.Open(path)
 	if os.IsNotExist(err) {
-		return record, "cache_miss"
+		return nil, "cache_miss"
 	}
 	if err != nil {
-		return record, "cache_unavailable"
+		return nil, "cache_unavailable"
 	}
 	defer file.Close()
 
-	body, err := io.ReadAll(io.LimitReader(file, 1025))
-	if err != nil || len(body) > 1024 || json.Unmarshal(body, &record) != nil {
-		return record, "cache_invalid"
+	var history reconnectHistory
+	body, err := io.ReadAll(io.LimitReader(file, maxReconnectHistoryBytes+1))
+	if err != nil || len(body) > maxReconnectHistoryBytes || json.Unmarshal(body, &history) != nil || history == nil {
+		return nil, "cache_invalid"
 	}
-	id, err := hex.DecodeString(record.NodeID)
-	if err != nil || len(id) != sha256.Size || record.ValidatedAt.IsZero() || record.ValidatedAt.After(now) {
-		return record, "cache_invalid"
+	if len(history) == 0 {
+		return nil, "cache_miss"
 	}
-	ttl := defaultReconnectTTL
-	if ttlHours != 0 {
-		ttl = time.Duration(ttlHours) * time.Hour
-	}
-	if now.Sub(record.ValidatedAt) >= ttl {
-		return record, "cache_expired"
-	}
-	return record, ""
+	return history, ""
 }
 
-func writeReconnectRecord(path string, record reconnectRecord) {
+func writeReconnectHistory(path string, history reconnectHistory) bool {
+	body, err := json.Marshal(history)
+	if err != nil || len(body) > maxReconnectHistoryBytes {
+		return false
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return
+		return false
 	}
 	file, err := os.CreateTemp(dir, ".pending-")
 	if err != nil {
-		return
+		return false
 	}
 	defer os.Remove(file.Name())
-	err = json.NewEncoder(file).Encode(record)
-	closeErr := file.Close()
-	if err == nil && closeErr == nil {
-		_ = os.Rename(file.Name(), path)
+	_, err = file.Write(body)
+	if err == nil {
+		err = file.Sync()
 	}
+	closeErr := file.Close()
+	return err == nil && closeErr == nil && os.Rename(file.Name(), path) == nil
 }
 
 func verifyProxyReachability(ctx context.Context, proxy C.Proxy, target string) bool {
