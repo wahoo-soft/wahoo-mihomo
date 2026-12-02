@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/netip"
@@ -14,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
+	"github.com/metacubex/mihomo/adapter/provider"
 	"github.com/metacubex/mihomo/component/auth"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/dialer"
@@ -43,6 +45,20 @@ import (
 )
 
 var mux sync.Mutex
+
+var reconnectRun struct {
+	sync.Mutex
+	cancel context.CancelFunc
+}
+
+func cancelReconnect() {
+	reconnectRun.Lock()
+	defer reconnectRun.Unlock()
+	if reconnectRun.cancel != nil {
+		reconnectRun.cancel()
+		reconnectRun.cancel = nil
+	}
+}
 
 func readConfig(path string) ([]byte, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -84,6 +100,7 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 func ApplyConfig(cfg *config.Config, force bool) {
 	mux.Lock()
 	defer mux.Unlock()
+	cancelReconnect()
 	log.SetLevel(cfg.General.LogLevel)
 
 	tunnel.OnSuspend()
@@ -112,8 +129,14 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	tunnel.OnInnerLoading()
 
 	initInnerTcp()
-	loadProvider(cfg.Providers)
-	updateProfile(cfg)
+	if cfg.Profile.Reconnect == nil {
+		loadProvider(cfg.Providers)
+		updateProfile(cfg)
+	} else {
+		updateProfile(cfg)
+		restoreReconnect(cfg)
+		loadProvider(cfg.Providers)
+	}
 	loadProvider(cfg.RuleProviders)
 	runtime.GC()
 	tunnel.OnRunning()
@@ -436,6 +459,36 @@ func updateUsers(users []auth.AuthUser) {
 	}
 }
 
+func restoreReconnect(cfg *config.Config) {
+	options := *cfg.Profile.Reconnect
+	proxy := cfg.Proxies[options.Group]
+	primary := cfg.Proxies["PROXY"]
+	if primary == nil || proxy == nil {
+		return
+	}
+	selector, ok := primary.Adapter().(*outboundgroup.Selector)
+	if !ok {
+		return
+	}
+	group, ok := proxy.Adapter().(*outboundgroup.URLTest)
+	if !ok || selector.Set(options.Group) != nil {
+		return
+	}
+	reconnectRun.Lock()
+	ctx, cancel := context.WithCancel(context.Background())
+	reconnectRun.cancel = cancel
+	reconnectRun.Unlock()
+
+	if !group.PrepareReconnect(ctx, options, cfg.ReconnectIdentities) {
+		return
+	}
+	for name, candidate := range cfg.Providers {
+		if inline, ok := candidate.(*provider.CompatibleProvider); ok {
+			inline.DeferInitialHealthCheck(name != options.Group)
+		}
+	}
+}
+
 func updateProfile(cfg *config.Config) {
 	profileCfg := cfg.Profile
 
@@ -530,6 +583,7 @@ func updateIPTables(cfg *config.Config) {
 }
 
 func Shutdown() {
+	cancelReconnect()
 	listener.Cleanup()
 	tproxy.CleanupTProxyIPTables()
 	resolver.StoreFakePoolState()

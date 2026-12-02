@@ -53,8 +53,13 @@ func WithSecret(secret string) Option {
 
 // ApplyConfig dispatch configure to all parts include ExternalController
 func ApplyConfig(cfg *config.Config) {
-	applyRoute(cfg)
+	if cfg.Profile.Reconnect == nil {
+		applyRoute(cfg)
+		executor.ApplyConfig(cfg, true)
+		return
+	}
 	executor.ApplyConfig(cfg, true)
+	applyRoute(cfg)
 }
 
 func applyRoute(cfg *config.Config) {

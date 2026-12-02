@@ -1,6 +1,9 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -179,6 +182,8 @@ type DNS struct {
 type Profile struct {
 	StoreSelected bool
 	StoreFakeIP   bool
+
+	Reconnect *outboundgroup.ReconnectOptions
 }
 
 // TLS config
@@ -211,6 +216,8 @@ type Config struct {
 	Tunnels       []LC.Tunnel
 	Sniffer       *sniffer.Config
 	TLS           *TLS
+
+	ReconnectIdentities map[string]string
 }
 
 type RawCors struct {
@@ -363,6 +370,8 @@ type RawExperimental struct {
 type RawProfile struct {
 	StoreSelected bool `yaml:"store-selected" json:"store-selected"`
 	StoreFakeIP   bool `yaml:"store-fake-ip" json:"store-fake-ip"`
+
+	Reconnect *outboundgroup.ReconnectOptions `yaml:"wahoo-last-known-good,omitempty" json:"wahoo-last-known-good,omitempty"`
 }
 
 type RawGeoXUrl struct {
@@ -681,6 +690,9 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 	}
 	config.Proxies = proxies
 	config.Providers = providers
+	if config.Profile.Reconnect != nil {
+		config.ReconnectIdentities = reconnectIdentities(rawCfg.Proxy, proxies)
+	}
 
 	listeners, err := parseListeners(rawCfg)
 	if err != nil {
@@ -860,10 +872,39 @@ func parseNTP(cfg *RawConfig) (*NTP, error) {
 }
 
 func parseProfile(cfg *RawConfig) (*Profile, error) {
+	reconnect := cfg.Profile.Reconnect
+	if reconnect != nil && !reconnect.Valid() {
+		reconnect = nil
+	}
 	return &Profile{
+		Reconnect:     reconnect,
 		StoreSelected: cfg.Profile.StoreSelected,
 		StoreFakeIP:   cfg.Profile.StoreFakeIP,
 	}, nil
+}
+
+// V3 uses static VLESS nodes. Hash the effective node definition excluding
+// the personalized credential, so a reused name cannot restore a replaced
+// endpoint and account changes do not alter the identity of the node itself.
+func reconnectIdentities(rawProxies []map[string]any, proxies map[string]C.Proxy) map[string]string {
+	identities := make(map[string]string, len(rawProxies))
+	for _, raw := range rawProxies {
+		name, _ := raw["name"].(string)
+		if proxy := proxies[name]; proxy == nil || proxy.Type() != C.Vless {
+			continue
+		}
+		identity := make(map[string]any, len(raw))
+		for field, value := range raw {
+			if field != "uuid" {
+				identity[field] = value
+			}
+		}
+		if encoded, err := json.Marshal(identity); err == nil {
+			digest := sha256.Sum256(encoded)
+			identities[name] = hex.EncodeToString(digest[:])
+		}
+	}
+	return identities
 }
 
 func parseTLS(cfg *RawConfig) (*TLS, error) {

@@ -39,11 +39,15 @@ type HealthCheck struct {
 	lastTouch      atomic.TypedValue[time.Time]
 	singleDo       *singledo.Single[struct{}]
 	timeout        time.Duration
+	skipInitial    bool
+	firstUse       atomic.Bool
 }
 
 func (hc *HealthCheck) process() {
 	ticker := time.NewTicker(hc.interval)
-	go hc.check()
+	if !hc.skipInitial {
+		go hc.check()
+	}
 	for {
 		select {
 		case <-ticker.C:
@@ -118,6 +122,9 @@ func (hc *HealthCheck) auto() bool {
 
 func (hc *HealthCheck) touch() {
 	hc.lastTouch.Store(time.Now())
+	if hc.firstUse.CompareAndSwap(true, false) {
+		go hc.check()
+	}
 }
 
 func (hc *HealthCheck) check() {
